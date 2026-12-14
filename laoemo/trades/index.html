@@ -72,7 +72,16 @@
     </div>
   </div>
   <span class="vsep"></span>
+  <label class="snd" title="在全景图上画出每一笔的建仓/加仓/减仓分腿（默认关闭，单笔回溯时始终显示）"><input type="checkbox" id="chk-legs"> 逐腿</label>
   <label class="snd" title="买卖 / 盈亏音效"><input type="checkbox" id="chk-sound" checked> 🔊 音效</label>
+  <span class="vsep"></span>
+  <div class="grp"><label>指标</label>
+    <div class="seg ind-grp" id="ind-grp">
+      <button class="indbtn on" data-ind="vol" title="OKX 真实 USDT 成交量副图（可开关）">VOL</button>
+      <button class="indbtn" data-ind="ema" title="EMA 20 / 60 / 200 均线（OKX 320根历史预热）">EMA</button>
+      <button class="indbtn" data-ind="rsi" title="Wilder RSI(14) 动量副图（含 70/30 超买超卖线）">RSI</button>
+    </div>
+  </div>
   <div class="focus" id="focus" hidden>
     <span id="focus-txt">聚焦</span><button id="focus-x" title="取消聚焦">✕</button>
   </div>
@@ -86,6 +95,7 @@
       <span class="lg"><i class="chip b">B</i>买入 · 开多/平空</span>
       <span class="lg"><i class="chip s">S</i>卖出 · 开空/平多</span>
       <span class="lg"><i class="chip b hollow">B</i>空心 = 平仓</span>
+      <span class="lg"><i class="chip leg">卖100</i>逐腿（分仓/加减仓）</span>
       <span class="lg"><i class="ln"></i>成本均价线</span>
       <span class="lg"><i class="tagp">浮盈</i>持仓浮盈标签</span>
       <span class="lg">悬停 K 线看买卖点详情</span>
@@ -103,17 +113,23 @@
         <span class="sym">BTC-USDT-SWAP</span>
         <span class="bar-tag" id="bar-label">1H</span>
         <span class="pos-badge" id="btc-badge">空仓</span>
-        <span class="px"><small>最新</small><span id="btc-px">—</span></span>
+        <span class="ind-read" id="btc-ind"></span>
+        <span class="px"><small id="btc-px-lbl">最新</small><span id="btc-px">—</span><small class="vol-hd" id="btc-vol"></small></span>
       </div>
       <div class="chartwrap">
         <div id="chart-btc" class="chart"></div>
         <div class="ov" id="ov-btc">
+          <div class="lv" id="ai-btc"></div>
           <div class="lv" id="nw-btc"></div>
           <div class="lv" id="pl-btc"></div>
           <div class="lv" id="mk-btc"></div>
         </div>
         <div class="tip" id="tip-btc"></div>
         <div class="wm">X：@SUOHA_AI</div>
+      </div>
+      <div class="rsiwrap" id="rsi-wrap-btc" hidden>
+        <div id="rsi-btc" class="rsichart"></div>
+        <span class="rsi-lbl" id="rsi-lbl-btc">RSI(14)</span>
       </div>
     </div>
 
@@ -123,17 +139,23 @@
         <span class="sym">ETH-USDT-SWAP</span>
         <span class="bar-tag" id="bar-label2">1H</span>
         <span class="pos-badge" id="eth-badge">空仓</span>
-        <span class="px"><small>最新</small><span id="eth-px">—</span></span>
+        <span class="ind-read" id="eth-ind"></span>
+        <span class="px"><small id="eth-px-lbl">最新</small><span id="eth-px">—</span><small class="vol-hd" id="eth-vol"></small></span>
       </div>
       <div class="chartwrap">
         <div id="chart-eth" class="chart"></div>
         <div class="ov" id="ov-eth">
+          <div class="lv" id="ai-eth"></div>
           <div class="lv" id="nw-eth"></div>
           <div class="lv" id="pl-eth"></div>
           <div class="lv" id="mk-eth"></div>
         </div>
         <div class="tip" id="tip-eth"></div>
         <div class="wm">X：@SUOHA_AI</div>
+      </div>
+      <div class="rsiwrap" id="rsi-wrap-eth" hidden>
+        <div id="rsi-eth" class="rsichart"></div>
+        <span class="rsi-lbl" id="rsi-lbl-eth">RSI(14)</span>
       </div>
     </div>
 
@@ -176,8 +198,10 @@
     <div class="flash" id="flash"></div>
   </section>
 
-  <!-- ===== 右：持仓 + 交易 ===== -->
+  <!-- ===== 右：持仓 + 单笔交割单 + 交易 ===== -->
   <aside class="right">
+    <div class="panel solodetail" id="solodetail" hidden></div>
+
     <div class="panel pos">
       <div class="panel-title">当前持仓<span class="hint" id="pos-count">0 个在场</span></div>
       <div id="pos-empty" class="pos-empty">空仓</div>
@@ -199,6 +223,7 @@
   <span>平仓时间：<i class="tag exact">精确</i>6 · <i class="tag rep">有据</i>3 · <i class="tag inf">推断</i>4 · <i class="tag inf">同小时</i>2</span>
   <span>收益率按收益÷保证金重算</span>
   <span>15 笔 $19,075,400 vs 官方 $19,116,769（差 0.216%）</span>
+  <span>逐腿 <b id="f-legs">41</b> 条（完整 10 · 部分 3 · 无腿 2）· 手续费合计 <b id="f-fee">$37,622</b> · 含 OKX 四周期 USDT 成交量 / 历史预热 EMA(20/60/200) &amp; RSI(14) 与 15 笔 AI 裸K推演（非投资建议）</span>
 </footer>
 
 <script src="assets/lib/lightweight-charts.js"></script>

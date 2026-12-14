@@ -15,6 +15,10 @@ const TZ = 8 * 3600 * 1000;
 const $ = (id) => document.getElementById(id);
 const BARS = { '15m': 900000, '30m': 1800000, '1H': 3600000, '4H': 14400000 };
 const WINDOW = { '15m': 320, '30m': 240, '1H': 150, '4H': 90 };
+// 单笔实盘演练：按周期自适应的开仓前酝酿根数、平仓后验证根数与特写同屏柱数
+const SOLO_PRE  = { '4H': 8, '1H': 16, '30m': 20, '15m': 24 };
+const SOLO_POST = { '4H': 6, '1H': 10, '30m': 12, '15m': 16 };
+const SOLO_WIN  = { '4H': 48, '1H': 72, '30m': 84, '15m': 96 };
 const CONF = { exact: '精确', reported: '有据', inferred: '推断', inferred_same_hour: '同小时' };
 const CH = 15, CW = 26;            // 图上 B/S 标记的尺寸（碰撞避让用）
 const MIN_BAR_PX = 0.5;            // lightweight-charts 的 K 线最小间距，无法突破
@@ -46,9 +50,15 @@ const fmtMD = (ms) => {
          pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes());
 };
 
-let K = null, T = null;
-let LWC = {};                       // 预转好的 lightweight-charts 数据：LWC[bar][inst]
-let charts = {}, series = {}, priceLines = [];
+let K = null, T = null, V = null, AI = null, W = null;
+let LWC = {}, LWC_VOL = {}, LWC_IND = {}; // 预转好的 K 线、OKX 成交量与 EMA/RSI 指标数据
+let charts = {}, series = {}, volSeries = {}, priceLines = [];
+let emaSeries = { btc: {}, eth: {} }, rsiCharts = {}, rsiSeries = {};
+let indOn = { vol: true, ema: false, rsi: false }; // 指标开关：精简裸 K 三件套
+const hoverMs = { btc: null, eth: null };          // 鼠标悬停所在 K 线时间戳
+const syncingRsi = { btc: false, eth: false };     // 主图与 RSI 副图双向同步防递归锁
+let showAiOverlay = true;           // 单笔回溯时是否在图上画 AI 支撑阻力带与关键形态标注
+let soloTab = 'ai';                 // 右侧单笔面板当前页签：'ai' | 'legs'
 let bar = '1H';
 let timeline = [];                  // 当前周期的全部 K 线时间戳
 let idx = 0;
@@ -57,6 +67,7 @@ let view = 'all';                   // all = 全景 | play = 实时播放
 let range = null;                   // 聚焦某一笔时的回放区间
 let focusT = null, focus = null;    // 被聚焦的那一笔 + 换算到当前周期的下标
 let soundOn = true, actx = null;
+let showLegs = false;               // 全景是否画逐腿标记（默认关，单笔回溯始终显示）
 let curActives = [];
 let markers = { 'BTC-USDT-SWAP': [], 'ETH-USDT-SWAP': [] };
 let dataKey = '';
@@ -127,7 +138,7 @@ function mkChart(el) {
     height: el.clientHeight || 260,
     layout: { background: { type: 'solid', color: '#FFFFFF' }, textColor: '#5C5234', fontSize: 11 },
     grid: { vertLines: { color: '#F8F1D2' }, horzLines: { color: '#F8F1D2' } },
-    rightPriceScale: { borderColor: '#EFE2B4', minimumWidth: 70, scaleMargins: { top: 0.13, bottom: 0.13 } },
+    rightPriceScale: { borderColor: '#EFE2B4', minimumWidth: 70, scaleMargins: { top: 0.08, bottom: 0.24 } },
     timeScale: {
       borderColor: '#EFE2B4', timeVisible: true, secondsVisible: false, rightOffset: 0,
       tickMarkFormatter: tickLabel,
@@ -156,11 +167,33 @@ function syncOverlay() {
 function fitCharts() {
   for (const key of ['btc', 'eth']) {
     const el = $('chart-' + key);
-    if (!el || !charts[key]) continue;
-    const w = el.clientWidth, h = el.clientHeight;
-    if (w > 0 && h > 0) { try { charts[key].resize(w, h); } catch (e) {} }
+    if (el && charts[key]) {
+      const w = el.clientWidth, h = el.clientHeight;
+      if (w > 0 && h > 0) { try { charts[key].resize(w, h); } catch (e) {} }
+    }
+    const rel = $('rsi-' + key);
+    if (rel && rsiCharts[key] && indOn.rsi) {
+      const rw = rel.clientWidth, rh = rel.clientHeight;
+      if (rw > 0 && rh > 0) { try { rsiCharts[key].resize(rw, rh); } catch (e) {} }
+    }
   }
   syncOverlay();
+}
+
+function mkRsiChart(el) {
+  return LightweightCharts.createChart(el, {
+    width: el.clientWidth || 900,
+    height: el.clientHeight || 64,
+    layout: { background: { type: 'solid', color: '#FFFFFF' }, textColor: '#5C5234', fontSize: 10 },
+    grid: { vertLines: { color: '#F8F1D2' }, horzLines: { color: '#FBF6E2' } },
+    rightPriceScale: { borderColor: '#EFE2B4', minimumWidth: 70, scaleMargins: { top: 0.1, bottom: 0.1 } },
+    timeScale: { visible: false, borderColor: '#EFE2B4', rightOffset: 0 },
+    localization: {
+      timeFormatter: (t) => fmtT(fromSec(t)),
+      priceFormatter: (p) => p.toFixed(1),
+    },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+  });
 }
 
 function initCharts() {
@@ -172,17 +205,233 @@ function initCharts() {
   };
   series.btc = charts.btc.addCandlestickSeries(cs);
   series.eth = charts.eth.addCandlestickSeries(cs);
+  const vsOpts = {
+    priceFormat: { type: 'volume' },
+    priceScaleId: '',
+    lastValueVisible: false,
+    priceLineVisible: false,
+  };
+  volSeries.btc = charts.btc.addHistogramSeries(vsOpts);
+  volSeries.eth = charts.eth.addHistogramSeries(vsOpts);
+  volSeries.btc.priceScale().applyOptions({ scaleMargins: { top: 0.79, bottom: 0 } });
+  volSeries.eth.priceScale().applyOptions({ scaleMargins: { top: 0.79, bottom: 0 } });
+
+  const emaCfg = [
+    ['e20', '#2563EB', 1.4],
+    ['e60', '#D97706', 1.4],
+    ['e200', '#7C3AED', 1.6],
+  ];
+  for (const key of ['btc', 'eth']) {
+    emaSeries[key] = {};
+    for (const [id, color, lineWidth] of emaCfg) {
+      emaSeries[key][id] = charts[key].addLineSeries({
+        color, lineWidth, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: true,
+      });
+    }
+    rsiCharts[key] = mkRsiChart($('rsi-' + key));
+    rsiSeries[key] = rsiCharts[key].addLineSeries({
+      color: '#7C3AED', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: true,
+      autoscaleInfoProvider: () => ({ priceRange: { minValue: 5, maxValue: 95 } }),
+    });
+    rsiSeries[key].createPriceLine({ price: 70, color: 'rgba(217,56,58,.58)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+    rsiSeries[key].createPriceLine({ price: 30, color: 'rgba(10,143,91,.58)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+    // 主图与 RSI 副图时间轴双向同步
+    charts[key].timeScale().subscribeVisibleLogicalRangeChange((r) => {
+      if (!r || !indOn.rsi || syncingRsi[key]) return;
+      syncingRsi[key] = true;
+      try { rsiCharts[key].timeScale().setVisibleLogicalRange(r); } catch (e) {}
+      syncingRsi[key] = false;
+    });
+    rsiCharts[key].timeScale().subscribeVisibleLogicalRangeChange((r) => {
+      if (!r || !indOn.rsi || syncingRsi[key]) return;
+      syncingRsi[key] = true;
+      try { charts[key].timeScale().setVisibleLogicalRange(r); } catch (e) {}
+      syncingRsi[key] = false;
+    });
+  }
 }
 
-/* 预转换每个周期/标的的数据，避免回放时逐帧构造对象 */
+/* 标准 EMA（含 OKX 前置历史收盘价预热，确保从第 0 根起零冷启动） */
+function calcEMA(pre, closes, n) {
+  const all = pre.concat(closes);
+  const offset = pre.length;
+  const out = new Array(closes.length);
+  const k = 2 / (n + 1);
+  let ema = null;
+  if (all.length >= n) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += all[i];
+    ema = sum / n;
+    for (let i = n; i < all.length; i++) {
+      ema = all[i] * k + ema * (1 - k);
+      if (i >= offset) out[i - offset] = ema;
+    }
+    if (n - 1 >= offset) out[n - 1 - offset] = sum / n;
+  }
+  return out;
+}
+
+/* 标准 Wilder RSI(14)（与 OKX / TradingView RMA 口径一致，含历史预热） */
+function calcRSI(pre, closes, n) {
+  const all = pre.concat(closes);
+  const offset = pre.length;
+  const out = new Array(closes.length);
+  if (all.length <= n) return out;
+  let gSum = 0, lSum = 0;
+  for (let i = 1; i <= n; i++) {
+    const d = all[i] - all[i - 1];
+    if (d > 0) gSum += d; else lSum -= d;
+  }
+  let ag = gSum / n, al = lSum / n;
+  const toRsi = (g, l) => l === 0 ? 100 : 100 - 100 / (1 + g / l);
+  if (n >= offset) out[n - offset] = toRsi(ag, al);
+  for (let i = n + 1; i < all.length; i++) {
+    const d = all[i] - all[i - 1];
+    const g = d > 0 ? d : 0;
+    const l = d < 0 ? -d : 0;
+    ag = (ag * (n - 1) + g) / n;
+    al = (al * (n - 1) + l) / n;
+    if (i >= offset) out[i - offset] = toRsi(ag, al);
+  }
+  return out;
+}
+
+/* 预转换每个周期/标的的数据（含 OKX 真实 USDT 成交量与历史预热 EMA/RSI），避免回放时逐帧构造对象 */
 function prepLWC() {
   LWC = {};
+  LWC_VOL = {};
+  LWC_IND = {};
   for (const b in BARS) {
     LWC[b] = {};
+    LWC_VOL[b] = {};
+    LWC_IND[b] = {};
     for (const inst in K.klines[b]) {
-      LWC[b][inst] = K.klines[b][inst].map((k) => ({
-        time: toSec(k[0]), open: k[1], high: k[2], low: k[3], close: k[4],
+      const karr = K.klines[b][inst];
+      const varr = V && V.volumes && V.volumes[b] ? V.volumes[b][inst] : null;
+      const pre = (W && W.closes && W.closes[b] && W.closes[b][inst]) ? W.closes[b][inst] : [];
+      const closes = karr.map((k) => k[4]);
+      const times = karr.map((k) => toSec(k[0]));
+      LWC[b][inst] = karr.map((k, i) => ({
+        time: times[i], open: k[1], high: k[2], low: k[3], close: k[4],
       }));
+      if (varr) {
+        LWC_VOL[b][inst] = karr.map((k, i) => {
+          const val = varr[i] || 0;
+          let sum = 0, cnt = 0;
+          for (let j = Math.max(0, i - 19); j <= i; j++) { sum += (varr[j] || 0); cnt++; }
+          const sma = cnt ? sum / cnt : 0;
+          const surge = sma > 0 && val >= sma * 1.5;
+          const up = k[4] >= k[1];
+          const col = up
+            ? (surge ? 'rgba(10,143,91,0.78)' : 'rgba(10,143,91,0.36)')
+            : (surge ? 'rgba(217,56,58,0.78)' : 'rgba(217,56,58,0.36)');
+          return { time: times[i], value: val, color: col };
+        });
+      }
+      const r20 = calcEMA(pre, closes, 20);
+      const r60 = calcEMA(pre, closes, 60);
+      const r200 = calcEMA(pre, closes, 200);
+      const rRsi = calcRSI(pre, closes, 14);
+      const toPts = (arr) => {
+        const pts = [];
+        for (let i = 0; i < arr.length; i++) {
+          if (arr[i] != null && isFinite(arr[i])) pts.push({ time: times[i], value: arr[i] });
+        }
+        return pts;
+      };
+      LWC_IND[b][inst] = {
+        e20: toPts(r20), e60: toPts(r60), e200: toPts(r200), rsi: toPts(rRsi),
+        raw: { e20: r20, e60: r60, e200: r200, rsi: rRsi },
+      };
+    }
+  }
+}
+
+/* 格式化 OKX 真实 USDT 成交额（原始单位：$M 百万 USDT） */
+function fmtVolUSDT(vM) {
+  if (vM == null || !isFinite(vM)) return '—';
+  if (vM >= 100) return (vM / 100).toFixed(2) + '亿 USDT';
+  if (vM >= 1) return Math.round(vM * 100).toLocaleString('en-US') + '万 USDT';
+  return Math.round(vM * 1e6).toLocaleString('en-US') + ' USDT';
+}
+
+function barIdxAt(inst, ms) {
+  const arr = K.klines[bar][inst];
+  const step = BARS[bar];
+  let lo = 0, hi = arr.length - 1;
+  while (lo <= hi) {
+    const m = (lo + hi) >> 1;
+    if (arr[m][0] + step <= ms) lo = m + 1;
+    else if (arr[m][0] > ms) hi = m - 1;
+    else return m;
+  }
+  return -1;
+}
+
+function volAt(inst, ms) {
+  if (!V || !V.volumes || !V.volumes[bar] || !V.volumes[bar][inst]) return null;
+  const m = barIdxAt(inst, ms);
+  if (m < 0) return null;
+  const varr = V.volumes[bar][inst];
+  let sum = 0, cnt = 0;
+  for (let j = Math.max(0, m - 19); j <= m; j++) { sum += (varr[j] || 0); cnt++; }
+  const v = varr[m] || 0;
+  const r = cnt && sum > 0 ? v / (sum / cnt) : 1;
+  return { v: v, r: r };
+}
+
+function indAt(inst, ms) {
+  const rec = LWC_IND[bar] && LWC_IND[bar][inst];
+  if (!rec) return null;
+  const m = barIdxAt(inst, ms);
+  if (m < 0) return null;
+  return { e20: rec.raw.e20[m], e60: rec.raw.e60[m], e200: rec.raw.e200[m], rsi: rec.raw.rsi[m] };
+}
+
+/* 更新顶部行情/成交额/指标实时读数（支持悬停指定 K 线或回退到当前回放时刻） */
+function updateHeaderReadout(key, inst, ms, isHover) {
+  const c = candleAt(inst, ms);
+  const lbl = $(key + '-px-lbl');
+  const pxEl = $(key + '-px');
+  const vEl = $(key + '-vol');
+  const iEl = $(key + '-ind');
+  const rLbl = $('rsi-lbl-' + key);
+  if (lbl) lbl.textContent = isHover ? fmtMD(ms) : '最新';
+  if (pxEl) pxEl.textContent = c ? fmtPx(c[4]) : '—';
+  const vb = volAt(inst, ms);
+  if (vEl) {
+    if (vb) {
+      vEl.textContent = '成交额 ' + fmtVolUSDT(vb.v) + ' (' + vb.r.toFixed(2) + '×)';
+      vEl.classList.toggle('surge', vb.r >= 1.5);
+      vEl.title = 'OKX 实测 USDT 成交额 $' + (vb.v * 1e6).toLocaleString('en-US', { maximumFractionDigits: 0 }) +
+                  ' USDT（相对20周期均量 ' + vb.r.toFixed(2) + '×）';
+    } else {
+      vEl.textContent = '';
+      vEl.classList.remove('surge');
+    }
+  }
+  const ind = indAt(inst, ms);
+  if (iEl) {
+    let ih = '';
+    if (ind && indOn.ema) {
+      if (ind.e20 != null) ih += '<span class="e20">E20 ' + fmtPx(ind.e20) + '</span>';
+      if (ind.e60 != null) ih += '<span class="e60">E60 ' + fmtPx(ind.e60) + '</span>';
+      if (ind.e200 != null) ih += '<span class="e200">E200 ' + fmtPx(ind.e200) + '</span>';
+    }
+    if (ind && indOn.rsi && ind.rsi != null) {
+      const rCls = ind.rsi >= 70 ? ' hi' : (ind.rsi <= 30 ? ' lo' : '');
+      ih += '<span class="rsi' + rCls + '">RSI14 ' + ind.rsi.toFixed(1) + '</span>';
+    }
+    iEl.innerHTML = ih;
+  }
+  if (rLbl) {
+    if (ind && ind.rsi != null) {
+      const rCls = ind.rsi >= 70 ? ' hi' : (ind.rsi <= 30 ? ' lo' : '');
+      rLbl.textContent = 'RSI(14) ' + ind.rsi.toFixed(1) + (ind.rsi >= 70 ? ' · 超买' : (ind.rsi <= 30 ? ' · 超卖' : ''));
+      rLbl.className = 'rsi-lbl' + rCls;
+    } else {
+      rLbl.textContent = 'RSI(14)';
+      rLbl.className = 'rsi-lbl';
     }
   }
 }
@@ -304,18 +553,83 @@ function clearPriceLines() {
   priceLines = [];
 }
 
-/* 只在数据真的变了才 setData（全景模式下数据恒定，回放时不再重复提交） */
+/* 只在数据或指标开关真的变了才 setData（全景模式下数据恒定，回放时按帧推进） */
 function setChartData(curMs) {
-  const key = view + '|' + bar + '|' + (view === 'all' ? 'full' : idx);
+  const indSig = (indOn.vol ? '1' : '0') + (indOn.ema ? '1' : '0') + (indOn.rsi ? '1' : '0');
+  const key = view + '|' + bar + '|' + indSig + '|' + (view === 'all' ? 'full' : idx);
   if (key === dataKey) return;
   dataKey = key;
-  const fb = LWC[bar]['BTC-USDT-SWAP'], fe = LWC[bar]['ETH-USDT-SWAP'];
-  if (view === 'all') {
-    series.btc.setData(fb);
-    series.eth.setData(fe);
-  } else {
-    series.btc.setData(fb.slice(0, countUpTo('BTC-USDT-SWAP', curMs)));
-    series.eth.setData(fe.slice(0, countUpTo('ETH-USDT-SWAP', curMs)));
+  const pairs = [['btc', 'BTC-USDT-SWAP'], ['eth', 'ETH-USDT-SWAP']];
+  for (const [ck, inst] of pairs) {
+    const f = LWC[bar][inst];
+    const v = LWC_VOL[bar] && LWC_VOL[bar][inst];
+    const ind = LWC_IND[bar] && LWC_IND[bar][inst];
+    const n = view === 'all' ? f.length : countUpTo(inst, curMs);
+    series[ck].setData(view === 'all' ? f : f.slice(0, n));
+    if (volSeries[ck]) {
+      volSeries[ck].setData((indOn.vol && v) ? (view === 'all' ? v : v.slice(0, n)) : []);
+    }
+    if (emaSeries[ck]) {
+      for (const ek of ['e20', 'e60', 'e200']) {
+        if (!emaSeries[ck][ek]) continue;
+        if (!indOn.ema || !ind) { emaSeries[ck][ek].setData([]); continue; }
+        const pts = ind[ek];
+        emaSeries[ck][ek].setData(view === 'all' ? pts : (pts.length === f.length ? pts.slice(0, n) : pts.filter((p) => fromSec(p.time) <= curMs)));
+      }
+    }
+    if (rsiSeries[ck]) {
+      if (!indOn.rsi || !ind) { rsiSeries[ck].setData([]); }
+      else {
+        const pts = ind.rsi;
+        rsiSeries[ck].setData(view === 'all' ? pts : (pts.length === f.length ? pts.slice(0, n) : pts.filter((p) => fromSec(p.time) <= curMs)));
+      }
+    }
+  }
+}
+
+/* 切换裸 K 三件套指标开关（VOL / EMA / RSI），静态全景与动态回放实时联动 */
+function toggleInd(name) {
+  if (!(name in indOn)) return;
+  indOn[name] = !indOn[name];
+  document.querySelectorAll('.indbtn').forEach((b) => {
+    b.classList.toggle('on', !!indOn[b.dataset.ind]);
+  });
+  for (const ck of ['btc', 'eth']) {
+    if (name === 'vol' && charts[ck]) {
+      charts[ck].priceScale('right').applyOptions({
+        scaleMargins: indOn.vol ? { top: 0.08, bottom: 0.24 } : { top: 0.06, bottom: 0.05 },
+      });
+    }
+    if (name === 'rsi') {
+      const rw = $('rsi-wrap-' + ck);
+      if (rw) rw.hidden = !indOn.rsi;
+    }
+  }
+  dataKey = '';
+  fitCharts();
+  render();
+  applyView();
+  requestAnimationFrame(() => {
+    fitCharts();
+    syncRsiRanges();
+    renderPosLabels(); renderNowLine(); renderMarkers(); renderAiLayer();
+  });
+}
+
+function syncRsiRanges() {
+  if (!indOn.rsi) return;
+  for (const ck of ['btc', 'eth']) {
+    if (!charts[ck] || !rsiCharts[ck]) continue;
+    try {
+      const ro = view === 'all' ? (focus ? 4 : 0) : (focusT ? 10 : 8);
+      rsiCharts[ck].timeScale().applyOptions({ rightOffset: ro });
+      const r = charts[ck].timeScale().getVisibleLogicalRange();
+      if (r) {
+        syncingRsi[ck] = true;
+        rsiCharts[ck].timeScale().setVisibleLogicalRange(r);
+        syncingRsi[ck] = false;
+      }
+    } catch (e) { syncingRsi[ck] = false; }
   }
 }
 
@@ -435,13 +749,42 @@ function drawEquity() {
 }
 
 /* ---------- 图上 B/S 标记 ---------- */
+/* 逐腿：老恶魔 12-06「实盘详细交割单」给出的建仓分腿 / 加仓腿 / 分批减仓腿 */
+function mkLeg(t, lg, ms) {
+  const isOpen = lg.side === 'open';
+  const b = t.side === 'short' ? !isOpen : isOpen;
+  const c = candleAt(t.inst, ms);
+  const sz = lg.size >= 1000 ? (lg.size / 1000).toFixed(lg.size % 1000 === 0 ? 0 : 1) + 'k'
+                              : (Math.round(lg.size * 100) / 100);
+  return {
+    time: toSec(ms),
+    hi: c ? c[2] : lg.px,
+    lo: c ? c[3] : lg.px,
+    above: !b,
+    cls: 'leg ' + (b ? 'b' : 's') + (isOpen ? '' : ' hollow'),
+    text: (b ? '买' : '卖') + sz,
+    w: 44,
+    h: 15,
+    leg: true,
+    t: t, isClose: !isOpen, lg: lg,
+    key: t.inst + '|leg' + t.id + '|' + lg.ts + '|' + lg.size,
+  };
+}
+
 function buildMarkers(curMs) {
   markers = { 'BTC-USDT-SWAP': [], 'ETH-USDT-SWAP': [] };
-  // 单笔回溯：只标这一笔的买点与卖点（两个都标，不随时间隐藏）
+  // 单笔回溯：全景看全段；实时演练（view === 'play'）无剧透按时间逐一揭晓开仓/逐腿/平仓
   if (focusT) {
     const t = focusT;
-    markers[t.inst].push(mkMarker(t, false, snap(t.open_ts)));
-    if (t.close_ts != null) markers[t.inst].push(mkMarker(t, true, snap(t.close_ts)));
+    const rev = view === 'play';
+    const oc = snap(t.open_ts), cc = t.close_ts != null ? snap(t.close_ts) : null;
+    if (!rev || oc <= curMs) markers[t.inst].push(mkMarker(t, false, oc));
+    if (cc != null && (!rev || cc <= curMs)) markers[t.inst].push(mkMarker(t, true, cc));
+    for (const lg of (t.legs || [])) {
+      if (lg.ts == null) continue;
+      const ls = snap(lg.ts);
+      if (!rev || ls <= curMs) markers[t.inst].push(mkLeg(t, lg, ls));
+    }
     return;
   }
   const reveal = view === 'play';       // 实时播放才按时间逐个揭示；全景一次全标
@@ -449,6 +792,14 @@ function buildMarkers(curMs) {
     const oc = snap(t.open_ts), cc = t.close_ts != null ? snap(t.close_ts) : null;
     if (!reveal || oc <= curMs) markers[t.inst].push(mkMarker(t, false, oc));
     if (cc != null && (!reveal || cc <= curMs)) markers[t.inst].push(mkMarker(t, true, cc));
+    // 全景下默认不画逐腿（避免 38 个标签遮挡 K 线），点工具栏「逐腿」可打开
+    if (showLegs && (t.legs || []).length >= 2) {
+      for (const lg of t.legs) {
+        if (lg.ts == null) continue;
+        const ls = snap(lg.ts);
+        if (!reveal || ls <= curMs) markers[t.inst].push(mkLeg(t, lg, ls));
+      }
+    }
   }
 }
 
@@ -631,14 +982,18 @@ function render() {
       }) });
     }
   }
-  // 单笔回溯：同时画开仓价实线与平仓价虚线，价差一目了然
+  // 单笔回溯：全景同时画开/平仓线；实盘演练按时间无剧透依次出现
   if (focusT) {
     const s = focusT.inst === 'BTC-USDT-SWAP' ? series.btc : series.eth;
-    priceLines.push({ series: s, line: s.createPriceLine({
-      price: focusT.open_px, color: focusT.side === 'short' ? '#D9383A' : '#0A8F5B',
-      lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: '开仓',
-    }) });
-    if (focusT.close_px != null) {
+    const rev = view === 'play';
+    const oc = snap(focusT.open_ts), cc = focusT.close_ts != null ? snap(focusT.close_ts) : null;
+    if (!rev || oc <= curMs) {
+      priceLines.push({ series: s, line: s.createPriceLine({
+        price: focusT.open_px, color: focusT.side === 'short' ? '#D9383A' : '#0A8F5B',
+        lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: '开仓',
+      }) });
+    }
+    if (focusT.close_px != null && (!rev || (cc != null && cc <= curMs))) {
       priceLines.push({ series: s, line: s.createPriceLine({
         price: focusT.close_px, color: focusT.realized >= 0 ? '#0A8F5B' : '#D9383A',
         lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '平仓',
@@ -650,6 +1005,8 @@ function render() {
   renderPosLabels();
   renderNowLine();
   renderMarkers();
+  renderAiLayer();
+  updateSoloBarState(curMs);
 
   // 锚点落在「当前这根 K 线之内」即算已生效。
   // 若按 a.ts <= curMs 判，4H 末根 12-06 00:00 永远看不到 01:00 的提现锚点。
@@ -745,9 +1102,8 @@ function render() {
     $('pos-count').textContent = '0 个在场';
   }
 
-  const cb = candleAt('BTC-USDT-SWAP', curMs), ce = candleAt('ETH-USDT-SWAP', curMs);
-  $('btc-px').textContent = cb ? fmtPx(cb[4]) : '—';
-  $('eth-px').textContent = ce ? fmtPx(ce[4]) : '—';
+  updateHeaderReadout('btc', 'BTC-USDT-SWAP', hoverMs.btc != null ? hoverMs.btc : curMs, hoverMs.btc != null);
+  updateHeaderReadout('eth', 'ETH-USDT-SWAP', hoverMs.eth != null ? hoverMs.eth : curMs, hoverMs.eth != null);
   const bA = actives.filter((t) => t.inst === 'BTC-USDT-SWAP');
   const eA = actives.filter((t) => t.inst === 'ETH-USDT-SWAP');
   const bb = $('btc-badge'), eb = $('eth-badge');
@@ -786,12 +1142,15 @@ function applyView() {
           c.timeScale().fitContent();
         }
       } else {
-        // 实时播放：固定柱宽，最新一根稳定停在右侧第 8 根处
-        c.timeScale().applyOptions({ barSpacing: Math.max(2.5, w / WINDOW[bar]), rightOffset: 8 });
+        // 实时播放：单笔演练用特写视野（~72根宽、右留10根），全局回放用宽视野
+        const winBars = focusT ? (SOLO_WIN[bar] || 72) : WINDOW[bar];
+        const ro = focusT ? 10 : 8;
+        c.timeScale().applyOptions({ barSpacing: Math.max(focusT ? 4 : 2.5, w / winBars), rightOffset: ro });
         c.timeScale().scrollToRealTime();
       }
     } catch (e) {}
   }
+  syncRsiRanges();
   syncOverlay();
   updateDensityNote();
 }
@@ -815,13 +1174,16 @@ function updateDensityNote() {
 
 function updateModeHint() {
   if (focusT) {
-    $('modehint').textContent = '单笔回溯：只显示 #' + focusT.id +
-      ' 的买点、卖点与总盈利；点「全览」或 ✕ 退出';
+    const pre = SOLO_PRE[bar] || 16;
+    $('modehint').textContent = view === 'play'
+      ? '单笔实盘演练 #' + focusT.id + '：从开仓前 ' + pre + ' 根(' + bar + ')无剧透逐根推进；点「看全段」恢复完整图'
+      : '单笔回溯 #' + focusT.id + '：点「▶ 演练本单」可从开仓前 ' + pre + ' 根重演开平仓全过程';
     return;
   }
-  const n = document.querySelectorAll('.mk').length;
+  const n = document.querySelectorAll('.mk:not(.leg)').length;
+  const ln = document.querySelectorAll('.mk.leg').length;
   $('modehint').textContent = view === 'all'
-    ? '全景：全部 K 线 + 买卖点（当前标出 ' + n + ' / 30），竖线为当前时刻；可拖动/滚轮缩放、切换周期'
+    ? '全景：全部 K 线 + 买卖点（' + n + ' / 30' + (ln ? ' · 逐腿 ' + ln : '') + '），可拖动/滚轮缩放'
     : '实时播放：K 线一根根冒出来，买卖点随时间出现，视图自动跟随最新一根';
 }
 
@@ -831,16 +1193,271 @@ function recomputeFocus() {
   const t = focusT;
   const a = idxOfMs(snap(t.open_ts));
   const b = t.close_ts != null ? idxOfMs(snap(t.close_ts)) : timeline.length - 1;
-  // 短单至少留出左右各 24 根上下文，避免屏幕里只剩十几根粗柱子
+  // 短单静态全景至少留出左右各 24 根上下文；实时演练按周期自适应前置/后置根数
   const pad = Math.max(24, Math.round((b - a) * 0.38));
+  const pre = SOLO_PRE[bar] || 16;
+  const post = SOLO_POST[bar] || 10;
   focus = {
     id: t.id,
+    openIdx: a,
+    closeIdx: b,
+    preBars: pre,
+    postBars: post,
     zoomFrom: Math.max(0, a - pad),
     zoomTo: Math.min(timeline.length - 1, b + pad),
-    playFrom: a,
-    playTo: Math.min(timeline.length - 1, b + pad),
+    playFrom: Math.max(0, a - pre),
+    playTo: Math.min(timeline.length - 1, b + post),
   };
   range = { from: focus.playFrom, to: focus.playTo };
+}
+
+/* 图上 AI 裸 K 推演标注层：成交量分隔区 + 阻力/支撑色带 + 止损参考线 + 关键信号 K 线引导气泡 */
+function renderAiLayer() {
+  for (const [key, inst] of [['btc', 'BTC-USDT-SWAP'], ['eth', 'ETH-USDT-SWAP']]) {
+    const box = $('ai-' + key);
+    const c = charts[key], s = series[key];
+    if (!box || !c || !s) continue;
+    const volChrome = (V && indOn.vol) ? '<div class="ai-vol-sep"></div>' : '';
+    const rev = (focusT && focusT.inst === inst && AI && AI.reviews) ? AI.reviews[String(focusT.id)] : null;
+    if (!rev || !showAiOverlay) {
+      box.innerHTML = volChrome;
+      continue;
+    }
+    const W = box.clientWidth, H = box.clientHeight;
+    if (W <= 0 || H <= 0) { box.innerHTML = ''; continue; }
+
+    let h = volChrome;
+    const maxY = indOn.vol ? H * 0.77 : H * 0.94;  // 开启成交量时严格避让底部 21.5% 副图
+    const placedC = [];     // 统一碰撞注册表：左侧标签 + 买/卖标记 + AI 引导气泡
+    const leftTagYs = [];
+    // 0. 读取已渲染的买/卖标记位置，让引导气泡自动避让
+    const mkBox = $('mk-' + key);
+    if (mkBox) {
+      mkBox.querySelectorAll('.mk').forEach((m) => {
+        const mx = parseFloat(m.style.left), my = parseFloat(m.style.top);
+        if (isFinite(mx) && isFinite(my)) {
+          const mw = m.classList.contains('wide') ? 94 : 34;
+          placedC.push({ x: mx, y: my, w: mw, h: 24 });
+        }
+      });
+    }
+    // 1. 支撑 / 阻力 / 互换色带
+    for (const z of (rev.zones || [])) {
+      let y1 = null, y2 = null;
+      try { y1 = s.priceToCoordinate(z.hi); y2 = s.priceToCoordinate(z.lo); } catch (e) {}
+      if (y1 == null || y2 == null || !isFinite(y1) || !isFinite(y2)) continue;
+      let top = Math.min(y1, y2), bot = Math.max(y1, y2);
+      if (bot < 0 || top > maxY) continue;
+      if (bot - top < 16) {
+        const mid = (top + bot) / 2;
+        top = mid - 8; bot = mid + 8;
+      }
+      top = Math.max(2, top);
+      bot = Math.min(maxY, bot);
+      const zH = Math.max(14, bot - top);
+      const zMid = top + zH / 2;
+      leftTagYs.push(zMid);
+      const zw = Math.min(270, z.label.length * 8.5 + 20);
+      placedC.push({ x: 8 + zw / 2, y: zMid, w: zw, h: 20 });
+      h += '<div class="ai-zone ' + z.type + '" style="top:' + top.toFixed(1) + 'px;height:' +
+           zH.toFixed(1) + 'px"><span class="ai-ztag">' + z.label + '</span></div>';
+    }
+    // 2. 隐含止损参考虚线（自动避让左侧色带标签，绝不叠字）
+    for (const ln of (rev.lines || [])) {
+      let y = null;
+      try { y = s.priceToCoordinate(ln.px); } catch (e) {}
+      if (y == null || !isFinite(y) || y < 8 || y > maxY) continue;
+      let tagCenter = y - 2;
+      for (const zy of leftTagYs) {
+        if (Math.abs(tagCenter - zy) < 20) {
+          tagCenter = y <= zy ? Math.max(12, zy - 21) : Math.min(maxY - 12, zy + 21);
+        }
+      }
+      const tagTopRel = (tagCenter - 9) - y;
+      const slw = Math.min(220, ln.label.length * 8.5 + 20);
+      placedC.push({ x: 8 + slw / 2, y: tagCenter, w: slw, h: 20 });
+      h += '<div class="ai-slline" style="top:' + y.toFixed(1) + 'px"><span class="ai-sltag" style="top:' +
+           tagTopRel.toFixed(1) + 'px">' + ln.label + '</span></div>';
+    }
+    // 3. 关键裸 K 形态引导气泡（单笔实盘演练时无剧透按时间逐一浮现）
+    let svgLines = '';
+    const soloPlay = !!(focusT && view === 'play');
+    const curMs = timeline[idx];
+    for (const co of (rev.callouts || [])) {
+      if (soloPlay && snap(co.ts) > curMs) continue;
+      let ax = null, ay = null;
+      try { ax = c.timeScale().timeToCoordinate(toSec(snap(co.ts))); } catch (e) {}
+      try { ay = s.priceToCoordinate(co.px); } catch (e) {}
+      if (ax == null || ay == null || !isFinite(ax) || !isFinite(ay)) continue;
+      if (ax < 10 || ax > W - 10 || ay < 6 || ay > maxY) continue;
+      const bw = Math.min(250, co.txt.length * 9 + 24);
+      const bh = 24;
+      let lx = Math.max(bw / 2 + 8, Math.min(W - bw / 2 - 8, ax + (co.dx || 0)));
+      let ly = Math.max(16, Math.min(maxY - bh / 2 - 4, ay + (co.dy || (co.pos === 'above' ? -36 : 36))));
+      const collides = (tx, ty) => placedC.some((p) =>
+        Math.abs(p.x - tx) < (p.w + bw) * 0.48 && Math.abs(p.y - ty) < ((p.h || bh) + bh) * 0.5 + 3
+      );
+      if (collides(lx, ly)) {
+        const dirY = co.pos === 'above' ? -1 : 1;
+        const cands = [
+          [lx, ly + dirY * 26], [lx, ly - dirY * 26],
+          [lx + 80, ly], [lx - 80, ly],
+          [lx + 90, ly + dirY * 26], [lx - 90, ly + dirY * 26],
+          [lx, ly + dirY * 52], [lx, ly - dirY * 52],
+        ];
+        for (const [cx, cy] of cands) {
+          const nx = Math.max(bw / 2 + 8, Math.min(W - bw / 2 - 8, cx));
+          const ny = Math.max(16, Math.min(maxY - bh / 2 - 4, cy));
+          if (!collides(nx, ny)) { lx = nx; ly = ny; break; }
+        }
+      }
+      placedC.push({ x: lx, y: ly, w: bw, h: bh });
+      const stroke = co.tone === 'down' ? '#D9383A' : (co.tone === 'up' ? '#0A8F5B' : (co.tone === 'info' ? '#2563EB' : '#D97706'));
+      svgLines += '<line x1="' + ax.toFixed(1) + '" y1="' + ay.toFixed(1) + '" x2="' + lx.toFixed(1) +
+                  '" y2="' + ly.toFixed(1) + '" stroke="' + stroke + '" stroke-width="1.3" stroke-dasharray="3 2" opacity="0.85"/>' +
+                  '<circle cx="' + ax.toFixed(1) + '" cy="' + ay.toFixed(1) + '" r="3.8" fill="' + stroke + '" stroke="#fff" stroke-width="1.5"/>';
+      h += '<div class="ai-callout ' + (co.tone || 'warn') + '" style="left:' + lx.toFixed(1) +
+           'px;top:' + ly.toFixed(1) + 'px">' + co.txt + '</div>';
+    }
+    if (svgLines) {
+      h = '<svg class="ai-svg" viewBox="0 0 ' + W + ' ' + H + '">' + svgLines + '</svg>' + h;
+    }
+    box.innerHTML = h;
+  }
+}
+
+/* 切换 K 线周期工具函数（供工具栏按钮与 AI 卡片「切 15m 看形态」共用） */
+function switchBar(targetBar) {
+  if (!BARS[targetBar] || bar === targetBar) return;
+  const curMs = timeline[idx];
+  stop();
+  document.querySelectorAll('.barbtn').forEach((x) => x.classList.toggle('on', x.dataset.bar === targetBar));
+  setBar(targetBar);
+  idx = idxOfMs(anchorMs != null ? anchorMs : curMs);
+  anchorMs = anchorMs != null ? anchorMs : curMs;
+  recomputeFocus();
+  if (focusT && focus && view === 'play') {
+    idx = Math.max(focus.playFrom, Math.min(focus.playTo, idx));
+    anchorMs = timeline[idx];
+  }
+  buildSeekMarks();
+  $('bar-label').textContent = targetBar;
+  $('bar-label2').textContent = targetBar;
+  render();
+  applyView();
+  if (focusT) renderSoloDetail(focusT);
+  requestAnimationFrame(() => { fitCharts(); applyView(); syncRsiRanges(); renderMarkers(); renderNowLine(); renderAiLayer(); });
+  setTimeout(() => { syncRsiRanges(); renderMarkers(); renderAiLayer(); }, 120);
+}
+
+/* 单笔回溯：右侧上方双 Tab（AI 裸 K 推演 + 交割单与逐腿明细，零遮挡左侧 K 线） */
+function renderSoloDetail(t) {
+  const el = $('solodetail');
+  if (!el) return;
+  if (!t) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  const rev = (AI && AI.reviews) ? AI.reviews[String(t.id)] : null;
+  if (!rev && soloTab === 'ai') soloTab = 'legs';
+
+  const legs = t.legs || [];
+  const st = t.legs_status || 'none';
+  const badge = st === 'complete'
+    ? '<span class="legok">完整逐腿 ' + legs.length + ' 条</span>'
+    : (st === 'partial'
+      ? '<span class="legwarn">部分腿 ' + legs.length + ' 条（非全量）</span>'
+      : '<span class="legwarn">该笔无逐腿数据</span>');
+
+  let tabsHtml = '';
+  if (rev) {
+    tabsHtml = '<div class="sd-tabs">' +
+      '<button class="sd-tab' + (soloTab === 'ai' ? ' on' : '') + '" data-sdtab="ai">🧠 AI 裸K推演</button>' +
+      '<button class="sd-tab' + (soloTab === 'legs' ? ' on' : '') + '" data-sdtab="legs">📋 交割单 (' + legs.length + ')</button>' +
+      '<button class="solo-ai-btn' + (showAiOverlay ? ' on' : '') + '" id="solo-ai-toggle" title="开关图上 AI 阻力/支撑带与关键裸K标注">图上线</button>' +
+      '</div>';
+  }
+
+  let bodyHtml = '';
+  if (rev && soloTab === 'ai') {
+    const barHint = (rev.best_bar && rev.best_bar !== bar)
+      ? '<button class="ai-barbtn" id="ai-switch-bar" data-bar="' + rev.best_bar + '">🔎 切 ' + rev.best_bar + ' 看形态</button>'
+      : '';
+    const pnlCls = t.realized >= 0 ? 'up' : 'down';
+    const pnlSign = t.realized > 0 ? '+' : '';
+    const posStr = t.inst.replace('-USDT-SWAP', '') + ' ' + (t.side === 'short' ? '做空' : '做多') + ' ' +
+      t.lev + ' · ' + (t.qty ? t.qty.toLocaleString('en-US') + '张' : '数量未披露');
+    const roiTxt = fmtPct(roiOf(t));
+    const recapHtml =
+      '<div class="ai-recap">' +
+        '<div class="ai-rc"><label>仓位规模</label><b>' + posStr + '</b></div>' +
+        '<div class="ai-rc"><label>总盈利 / 收益率</label><b class="' + pnlCls + '">' +
+          pnlSign + fmtUSD(t.realized) + ' (' + roiTxt + ')</b></div>' +
+        '<div class="ai-rc"><label>入场点位</label><b>' + fmtMD(t.open_ts) + ' @ ' + fmtPx(t.open_px) + '</b></div>' +
+        '<div class="ai-rc"><label>出场点位 (' + (CONF[t.close_conf] || t.close_conf) + ')</label><b>' +
+          (t.close_ts != null ? fmtMD(t.close_ts) + ' @ ' + fmtPx(t.close_px) : '待考') + '</b></div>' +
+      '</div>';
+    bodyHtml = '<div class="ai-card">' +
+      '<div class="ai-toprow"><span class="ai-setup">' + rev.setup_tag + '</span>' + barHint + '</div>' +
+      recapHtml +
+      '<div class="ai-sec"><div class="ai-sec-t">开仓依据（裸 K 形态 + 成交量）</div><ul class="ai-ul">' +
+        rev.entry_points.map((x) => '<li>' + x + '</li>').join('') +
+      '</ul></div>' +
+      '<div class="ai-sec"><div class="ai-sec-t">止盈 / 隐含止损推演</div><ul class="ai-ul">' +
+        rev.exit_sl.map((x) => '<li>' + x + '</li>').join('') +
+      '</ul></div>' +
+      '<div class="ai-sec"><div class="ai-sec-t">当时宏观与资金背景</div><div class="ai-macro">' + rev.macro + '</div></div>' +
+      '<div class="ai-rules">' +
+        rev.rules.map((r) => '<span class="ai-pill ' + (r.ok ? 'ok' : 'warn') + '">' + (r.ok ? '✅ ' : '⚠️ ') + r.txt + '</span>').join('') +
+      '</div>' +
+      '<div class="ai-foot">口径：' + rev.confidence_note + ' · ' + (AI.disclaimer || '') + '</div>' +
+      '</div>';
+  } else {
+    const kvs = [];
+    if (t.fee_usd != null) kvs.push(['手续费', '-$' + t.fee_usd.toLocaleString('en-US'), 'fee']);
+    if (t.margin_wan != null) kvs.push(['保证金', t.margin_wan.toLocaleString('en-US') + ' 万U', '']);
+    if (t.pos_value_wan != null) kvs.push(['持仓价值', t.pos_value_wan.toLocaleString('en-US') + ' 万U', '']);
+    if (t.max_qty != null) kvs.push(['最大持仓', t.max_qty.toLocaleString('en-US') + ' 张', '']);
+    if (t.hold_str) kvs.push(['持仓时长', t.hold_str, '']);
+    let gridHtml = '';
+    if (kvs.length) {
+      gridHtml = '<div class="sd-grid">' + kvs.map(([k, v, cls]) =>
+        '<div class="sd-kv"><label>' + k + '</label><b' + (cls ? ' class="' + cls + '"' : '') + '>' + v + '</b></div>'
+      ).join('') + '</div>';
+    }
+    let legsHtml = '';
+    if (legs.length) {
+      legsHtml = '<div class="sd-legs-wrap"><div class="sd-legs-h"><span>逐腿操作记录（交割单）</span><span>时间 / 方向 / 数量 / 均价</span></div>';
+      for (const lg of legs) {
+        const isOpen = lg.side === 'open';
+        const b = t.side === 'short' ? !isOpen : isOpen;
+        legsHtml += '<div class="sd-leg">' +
+          '<span class="tm">' + fmtMD(lg.ts) + '</span>' +
+          '<span class="ac ' + (b ? 'b' : 's') + (isOpen ? '' : ' hollow') + '">' + (b ? '买' : '卖') + '</span>' +
+          '<span class="sz">' + lg.size.toLocaleString('en-US') + '</span>' +
+          '<span class="px">@' + fmtPx(lg.px) + '</span></div>';
+      }
+      legsHtml += '</div>';
+    } else {
+      legsHtml = '<div class="sd-legs-wrap"><div class="sd-empty">该笔交易暂无公开逐腿交割明细（仅保留仓位级开/平仓均价）</div></div>';
+    }
+    bodyHtml = gridHtml + legsHtml;
+  }
+
+  el.hidden = false;
+  el.innerHTML = (rev ? tabsHtml : '<div class="sd-head"><span>#' + t.id + ' 交割单与逐腿</span>' + badge + '</div>') + bodyHtml;
+  el.querySelectorAll('.sd-tab').forEach((btn) => {
+    btn.onclick = () => { soloTab = btn.dataset.sdtab; renderSoloDetail(t); };
+  });
+  const aiBtn = $('solo-ai-toggle');
+  if (aiBtn) aiBtn.onclick = () => {
+    showAiOverlay = !showAiOverlay;
+    aiBtn.classList.toggle('on', showAiOverlay);
+    renderAiLayer();
+  };
+  const sw = $('ai-switch-bar');
+  if (sw) sw.onclick = () => switchBar(sw.dataset.bar);
 }
 
 /* 单笔回溯：只留这一笔的图与上方独立摘要栏，永不遮挡 K 线 */
@@ -867,30 +1484,150 @@ function applySolo() {
         '<div class="solo-id">' +
           '<span class="coin">' + logoHtml(t.inst) + '</span>' +
           '<b>#' + t.id + '</b>' +
-          '<span>' + t.inst.replace('-USDT-SWAP', 'USDT') + '</span>' +
-          '<span class="side ' + t.side + '">' + (t.side === 'short' ? '做空' : '做多') + '</span>' +
+          '<span>' + t.inst.replace('-USDT-SWAP', '') + '</span>' +
+          '<span class="side ' + t.side + '">' + (t.side === 'short' ? '空' : '多') + '</span>' +
           '<span class="lev">' + t.lev + '</span>' +
-          '<span class="qty">' + (t.qty ? t.qty.toLocaleString() + ' 张' : '数量未披露') + '</span>' +
+          '<span class="qty">' + (t.qty ? t.qty.toLocaleString() + '张' : '量未披露') + '</span>' +
           '<span class="conf ' + t.close_conf + '">' + (CONF[t.close_conf] || t.close_conf) + '</span>' +
         '</div>' +
         '<div class="solo-pts">' +
-          '<span class="solo-pt"><span class="k">' + (ob ? '买开' : '卖开') + '</span>' +
-            '<span class="v">' + fmtMD(t.open_ts) + ' @ ' + fmtPx(t.open_px) + '</span></span>' +
+          '<span class="solo-pt"><span class="k">开</span>' +
+            '<span class="v">' + fmtMD(t.open_ts) + ' @' + fmtPx(t.open_px) + '</span></span>' +
           (t.close_ts != null
-            ? '<span class="solo-pt"><span class="k">' + (cb ? '买平' : '卖平') + '</span>' +
-              '<span class="v">' + fmtMD(t.close_ts) + ' @ ' + fmtPx(t.close_px) + '</span></span>'
-            : '<span class="solo-pt"><span class="k">平仓</span><span class="v">待考</span></span>') +
+            ? '<span class="solo-pt"><span class="k">平</span>' +
+              '<span class="v">' + fmtMD(t.close_ts) + ' @' + fmtPx(t.close_px) + '</span></span>'
+            : '<span class="solo-pt"><span class="k">平</span><span class="v">待考</span></span>') +
         '</div>' +
-        '<div class="solo-pnl ' + (t.realized >= 0 ? 'up' : 'down') + '">' +
+        '<div class="solo-pnl ' + (t.realized >= 0 ? 'up' : 'down') + '" id="solo-pnl">' +
           '<span class="k">盈利</span><b>' + fmtUSD(t.realized) + '</b>' +
           '<span class="p">' + fmtPct(roiOf(t)) + '</span>' +
         '</div>' +
-        '<button class="solo-x" id="solo-close" title="返回全景双图">✕ 返回全景</button>';
+        '<div class="solo-acts">' +
+          '<button class="solo-play" id="solo-play" title="从开仓前自动预留 K 线开始无剧透实盘演练">▶ 演练本单</button>' +
+          '<button class="solo-x" id="solo-full" hidden title="退出实时演练，查看本单完整 K 线">▦ 全段</button>' +
+          '<button class="solo-x" id="solo-close" title="返回全景双图">✕ 全景</button>' +
+        '</div>';
+      const playBtn = $('solo-play');
+      if (playBtn) playBtn.onclick = () => {
+        if (view === 'play' && playing) { stop(); updateSoloBarState(timeline[idx]); }
+        else startSoloReplay();
+      };
+      const fullBtn = $('solo-full');
+      if (fullBtn) fullBtn.onclick = () => exitSoloReplay();
       const closeBtn = $('solo-close');
-      if (closeBtn) closeBtn.onclick = () => { clearFocus(); buildSeekMarks(); render(); applyView(); };
+      if (closeBtn) closeBtn.onclick = () => { stop(); clearFocus(); buildSeekMarks(); render(); applyView(); };
+      updateSoloBarState(timeline[idx]);
     }
   }
+  renderSoloDetail(t);
   fitCharts();      // 隐藏/恢复图表后尺寸会变，必须重新量一次
+}
+
+/* 同步单笔顶部栏状态：实时浮盈 / 开仓倒计时 / 演练按钮文案 */
+function updateSoloBarState(curMs) {
+  if (!focusT || !focus) return;
+  const pnlEl = $('solo-pnl');
+  const playBtn = $('solo-play');
+  const fullBtn = $('solo-full');
+  const soloPlay = view === 'play';
+  if (fullBtn) fullBtn.hidden = !soloPlay;
+  if (playBtn) {
+    playBtn.classList.toggle('playing', soloPlay && playing);
+    if (!soloPlay) playBtn.textContent = '▶ 演练本单';
+    else if (playing) playBtn.textContent = '⏸ 暂停';
+    else if (idx >= focus.playTo) playBtn.textContent = '↺ 重播本单';
+    else playBtn.textContent = '▶ 继续';
+  }
+  if (!pnlEl) return;
+  const t = focusT;
+  if (!soloPlay) {
+    pnlEl.className = 'solo-pnl ' + (t.realized >= 0 ? 'up' : 'down');
+    pnlEl.innerHTML = '<span class="k">盈利</span><b>' + fmtUSD(t.realized) + '</b><span class="p">' + fmtPct(roiOf(t)) + '</span>';
+    return;
+  }
+  const oc = snap(t.open_ts), cc = t.close_ts != null ? snap(t.close_ts) : null;
+  if (curMs < oc) {
+    const left = Math.max(1, focus.openIdx - idx);
+    pnlEl.className = 'solo-pnl pre';
+    pnlEl.innerHTML = '<span class="k">开仓铺垫</span><b class="pre">距开仓 ' + left + ' 根</b>';
+  } else if (cc == null || curMs < cc) {
+    const c = candleAt(t.inst, curMs);
+    const mark = c ? c[4] : t.open_px;
+    const lev = parseFloat(t.lev) || 1;
+    // 若有完整逐腿记录，按截至当前 K 线的真实持仓数量与加权开仓均价算实时浮盈，避免多腿/做T单初期失真
+    let curQty = t.qty || 0, avgPx = t.open_px, partRealized = 0;
+    if (t.legs_status === 'complete' && t.legs && t.legs.length) {
+      let q = 0, cost = 0, real = 0;
+      for (const lg of t.legs) {
+        if (lg.ts == null || snap(lg.ts) > curMs) continue;
+        if (lg.side === 'open') {
+          cost += lg.size * lg.px;
+          q += lg.size;
+        } else if (q > 0) {
+          const a = cost / q;
+          const dq = Math.min(q, lg.size);
+          real += (t.side === 'short' ? (a - lg.px) : (lg.px - a)) * dq;
+          q -= dq;
+          cost = q > 0 ? a * q : 0;
+        }
+      }
+      if (q > 0) { curQty = q; avgPx = cost / q; partRealized = real; }
+    }
+    const diff = t.side === 'short' ? (avgPx - mark) : (mark - avgPx);
+    const upnl = curQty ? (diff * curQty + partRealized) : 0;
+    const margin = curQty ? (avgPx * curQty / lev) : 0;
+    const pct = margin > 0 ? (upnl / margin * 100) : ((diff / avgPx) * lev * 100);
+    const cls = (curQty ? upnl : diff) > 0 ? 'up' : ((curQty ? upnl : diff) < 0 ? 'down' : '');
+    if (curQty) {
+      pnlEl.className = 'solo-pnl ' + cls;
+      pnlEl.innerHTML = '<span class="k">实时浮盈</span><b>' + fmtUSD(upnl) + '</b><span class="p">' + fmtPct(pct) + '</span>';
+    } else {
+      pnlEl.className = 'solo-pnl ' + cls;
+      pnlEl.innerHTML = '<span class="k">持仓中</span><b>' + fmtPct(pct) + '</b>';
+    }
+  } else {
+    pnlEl.className = 'solo-pnl ' + (t.realized >= 0 ? 'up' : 'down');
+    pnlEl.innerHTML = '<span class="k">已落袋</span><b>' + fmtUSD(t.realized) + '</b><span class="p">' + fmtPct(roiOf(t)) + '</span>';
+  }
+}
+
+/* 启动/继续/重播单笔实盘演练（从开仓前 N 根自适应起跑，无剧透推进） */
+function startSoloReplay() {
+  if (!focusT || !focus) return;
+  const freshStart = view !== 'play' || idx < focus.playFrom || idx >= focus.playTo;
+  if (view !== 'play') {
+    view = 'play';
+    document.querySelectorAll('.viewbtn').forEach((x) =>
+      x.classList.toggle('on', x.dataset.view === 'play'));
+  }
+  if (freshStart) {
+    idx = focus.playFrom;
+    anchorMs = timeline[idx];
+    dataKey = '';
+    seenMk.clear();
+    fired.clear();
+  }
+  render();
+  applyView();
+  play();
+  updateSoloBarState(timeline[idx]);
+}
+
+/* 退出单笔演练，回到本单完整静态复盘视图 */
+function exitSoloReplay() {
+  if (!focusT || !focus) return;
+  stop();
+  view = 'all';
+  document.querySelectorAll('.viewbtn').forEach((x) =>
+    x.classList.toggle('on', x.dataset.view === 'all'));
+  idx = focus.openIdx;
+  anchorMs = timeline[idx];
+  dataKey = '';
+  seenMk.clear();
+  fired.clear();
+  render();
+  applyView();
+  requestAnimationFrame(() => { fitCharts(); applyView(); syncRsiRanges(); renderMarkers(); renderNowLine(); renderAiLayer(); });
 }
 
 function updateFocusChip() {
@@ -921,15 +1658,16 @@ function jumpToTrade(t) {
     seenMk.clear();
   }
   focusT = t;
+  soloTab = (AI && AI.reviews && AI.reviews[String(t.id)]) ? 'ai' : 'legs';
   recomputeFocus();
-  idx = focus.playFrom;
+  idx = focus.openIdx;
   anchorMs = timeline[idx];
   fired.clear();
   updateFocusChip();
   render();
   applyView();
   // 下一帧再校准一次叠加层坐标，避免刚展开单图高度时的 1 帧偏移
-  requestAnimationFrame(() => { fitCharts(); applyView(); renderMarkers(); renderNowLine(); });
+  requestAnimationFrame(() => { fitCharts(); applyView(); syncRsiRanges(); renderMarkers(); renderNowLine(); renderAiLayer(); });
   // 窄屏端交易列表在图表下方，点选后自动滚动回单笔信息栏与 K 线图
   if (window.innerWidth <= 1180) {
     const sb = $('solobar');
@@ -948,9 +1686,10 @@ function step() {
   if (view === 'play') applyView();
 }
 
-/* 回放推进到 ms 时，触发该时刻的开/平仓音效 */
+/* 回放推进到 ms 时，触发该时刻的开/平仓音效（单笔演练时仅触发本单，避免串音） */
 function fireSoundsAt(ms) {
-  for (const t of T.trades) {
+  const list = focusT ? [focusT] : T.trades;
+  for (const t of list) {
     const oc = snap(t.open_ts), cc = t.close_ts != null ? snap(t.close_ts) : null;
     if (oc === ms && !fired.has('o' + t.id)) {
       fired.add('o' + t.id);
@@ -1001,6 +1740,7 @@ function stop() {
   if (timer) { clearInterval(timer); timer = null; }
   $('btn-play').textContent = '▶ 播放';
   $('live-dot').classList.remove('on');
+  if (focusT) updateSoloBarState(timeline[idx]);
 }
 function seekToIdx(i) {
   idx = Math.max(0, Math.min(i, timeline.length - 1));
@@ -1054,9 +1794,15 @@ function buildSeekMarks() {
 }
 
 /* ---------- 十字光标悬浮提示 ---------- */
-function tipHtml(t, isClose) {
+function tipHtml(t, isClose, lg) {
   const head = '<b>#' + t.id + '</b> ' + t.inst.replace('-USDT-SWAP', '') + ' ' +
     (t.side === 'short' ? '做空' : '做多') + ' ' + t.lev;
+  if (lg) {
+    const isOpen = lg.side === 'open';
+    const act = (t.side === 'short' ? !isOpen : isOpen) ? '买入' : '卖出';
+    return head + ' · <b>逐腿(' + (isOpen ? '开仓/加仓' : '平仓/减仓') + ')</b><br>' +
+      fmtT(lg.ts) + '<br>' + act + ' ' + lg.size.toLocaleString('en-US') + ' @ ' + fmtPx(lg.px);
+  }
   if (!isClose) {
     const lev = parseFloat(t.lev) || 1;
     return head + ' · <b>开仓</b><br>' + fmtT(t.open_ts) + ' @ ' + fmtPx(t.open_px) +
@@ -1074,10 +1820,17 @@ function bindTips() {
   for (const [key, inst] of [['btc', 'BTC-USDT-SWAP'], ['eth', 'ETH-USDT-SWAP']]) {
     charts[key].subscribeCrosshairMove((param) => {
       const tip = $('tip-' + key);
-      if (!tip) return;
       if (!param || param.time == null || !param.point) {
-        tip.style.display = 'none'; hlMarkers(key, null); return;
+        hoverMs[key] = null;
+        if (timeline.length) updateHeaderReadout(key, inst, timeline[idx], false);
+        if (tip) tip.style.display = 'none';
+        hlMarkers(key, null);
+        return;
       }
+      const ms = fromSec(param.time);
+      hoverMs[key] = ms;
+      updateHeaderReadout(key, inst, ms, true);
+      if (!tip) return;
       // 精确命中优先；否则就近吸附——全景下一根 K 线可能只有 1px 宽，要求精确命中没法用
       const c = charts[key], px = param.point.x;
       let hits = [], exactAny = false;
@@ -1088,7 +1841,7 @@ function bindTips() {
         const d = Math.abs(mx - px);
         const ex = m.time === param.time;
         if (ex) exactAny = true;
-        if (ex || d <= NEAR_PX) hits.push({ t: m.t, isClose: m.isClose, ex: ex, time: m.time, d: d });
+        if (ex || d <= NEAR_PX) hits.push({ t: m.t, isClose: m.isClose, lg: m.lg || null, ex: ex, time: m.time, d: d });
       }
       if (exactAny) {
         hits = hits.filter((h) => h.ex);
@@ -1098,7 +1851,9 @@ function bindTips() {
       }
       hlMarkers(key, hits.map((h) => h.time));
       if (!hits.length) { tip.style.display = 'none'; return; }
-      tip.innerHTML = hits.map((h) => tipHtml(h.t, h.isClose)).join('<hr>');
+      const vb = volAt(inst, ms);
+      const volLine = vb ? '<hr><i>当根成交额 ' + fmtVolUSDT(vb.v) + '（' + vb.r.toFixed(2) + '× 均量）</i>' : '';
+      tip.innerHTML = hits.map((h) => tipHtml(h.t, h.isClose, h.lg)).join('<hr>') + volLine;
       tip.style.display = 'block';
       const wrap = $('chart-' + key).parentElement;
       const W = wrap.clientWidth, H = wrap.clientHeight;
@@ -1109,6 +1864,18 @@ function bindTips() {
       tip.style.left = Math.max(3, left) + 'px';
       tip.style.top = Math.max(3, top) + 'px';
     });
+    if (rsiCharts[key]) {
+      rsiCharts[key].subscribeCrosshairMove((param) => {
+        if (!param || param.time == null) {
+          hoverMs[key] = null;
+          if (timeline.length) updateHeaderReadout(key, inst, timeline[idx], false);
+          return;
+        }
+        const ms = fromSec(param.time);
+        hoverMs[key] = ms;
+        updateHeaderReadout(key, inst, ms, true);
+      });
+    }
   }
 }
 
@@ -1122,12 +1889,22 @@ async function loadData(name, key) {
   return r.json();
 }
 
+async function loadOpt(name) {
+  try {
+    const r = await fetch('data/' + name);
+    return r.ok ? r.json() : null;
+  } catch (e) { return null; }
+}
+
 async function boot() {
-  const [k, t] = await Promise.all([
+  const [k, t, v, ai, wm] = await Promise.all([
     loadData('klines.json', '__KLINES__'),
     loadData('trades.json', '__TRADES__'),
+    loadOpt('volumes.json'),
+    loadOpt('ai_pa_reviews.json'),
+    loadOpt('warmup.json'),
   ]);
-  K = k; T = t;
+  K = k; T = t; V = v; AI = ai; W = wm;
   if (!T.trades || !T.trades.length) throw new Error('trades.json 里没有交易数据');
   if (!K.klines || !K.klines['1H']) throw new Error('klines.json 缺少 1H 周期数据');
 
@@ -1136,6 +1913,15 @@ async function boot() {
   initCharts();
   buildTrades();
   buildSeekMarks();
+
+  const lg = $('chk-legs');
+  if (lg) lg.onchange = () => {
+    showLegs = lg.checked;
+    seenMk.clear();
+    render();
+  };
+  if ($('f-legs') && T.meta.total_legs != null) $('f-legs').textContent = String(T.meta.total_legs);
+  if ($('f-fee') && T.meta.total_fee_usd != null) $('f-fee').textContent = fmtUSD(T.meta.total_fee_usd);
   bindTips();
 
   $('coin-btc').innerHTML = logoHtml('BTC-USDT-SWAP');
@@ -1156,7 +1942,11 @@ async function boot() {
     '账户权益未扣提现：币coin 快照里的「累计提现」是时点累计值而非提现事件，' +
     '提现发生在哪一刻无从得知，硬扣会让权益在 11-23 跌成负数。';
 
-  $('btn-play').onclick = () => playing ? stop() : play();
+  $('btn-play').onclick = () => {
+    if (playing) { stop(); return; }
+    if (focusT && view === 'all') { startSoloReplay(); return; }
+    play();
+  };
   $('btn-reset').onclick = () => {
     stop(); clearFocus(); idx = 0; anchorMs = timeline[0];
     fired.clear(); seenMk.clear();
@@ -1177,6 +1967,10 @@ async function boot() {
   document.querySelectorAll('.viewbtn').forEach((b) => {
     b.onclick = () => {
       if (view === b.dataset.view) return;
+      if (focusT) {
+        if (b.dataset.view === 'play') { startSoloReplay(); return; }
+        else { exitSoloReplay(); return; }
+      }
       view = b.dataset.view;
       document.querySelectorAll('.viewbtn').forEach((x) => x.classList.toggle('on', x === b));
       dataKey = ''; seenMk.clear();
@@ -1184,22 +1978,10 @@ async function boot() {
     };
   });
   document.querySelectorAll('.barbtn').forEach((b) => {
-    b.onclick = () => {
-      const curMs = timeline[idx];
-      stop();
-      document.querySelectorAll('.barbtn').forEach((x) => x.classList.remove('on'));
-      b.classList.add('on');
-      setBar(b.dataset.bar);
-      // 换周期后保持同一时刻：用 anchorMs（未被粗周期截断的原始时刻），
-      // 这样 1H → 4H → 1H 往返不会丢时间
-      idx = idxOfMs(anchorMs != null ? anchorMs : curMs);
-      anchorMs = anchorMs != null ? anchorMs : curMs;
-      recomputeFocus();
-      buildSeekMarks();
-      $('bar-label').textContent = b.dataset.bar;
-      $('bar-label2').textContent = b.dataset.bar;
-      render(); applyView();
-    };
+    b.onclick = () => switchBar(b.dataset.bar);
+  });
+  document.querySelectorAll('.indbtn').forEach((b) => {
+    b.onclick = () => toggleInd(b.dataset.ind);
   });
 
   updateModeHint();
@@ -1210,10 +1992,10 @@ async function boot() {
   window.addEventListener('resize', onResize);
   setTimeout(onResize, 120);
   setTimeout(onResize, 500);
-  // 缩放/拖动图表时，叠加层（标记、浮盈标签、竖线）要跟着重新定位
+  // 缩放/拖动图表时，叠加层（标记、浮盈标签、竖线、AI推演标注）要跟着重新定位
   try {
     const onView = () => {
-      renderPosLabels(); renderNowLine(); renderMarkers();
+      renderPosLabels(); renderNowLine(); renderMarkers(); renderAiLayer();
       updateModeHint();      // 标记数会随可见范围变，applyView 之后必须刷新
     };
     charts.btc.timeScale().subscribeVisibleLogicalRangeChange(onView);
@@ -1225,7 +2007,10 @@ async function boot() {
     get bar() { return bar; },
     get view() { return view; },
     get focus() { return focus; },
-    T, K, charts, series, getIdx: () => idx, seekToIdx, play, stop, setBar, render, applyView,
+    get showLegs() { return showLegs; },
+    get indOn() { return Object.assign({}, indOn); },
+    toggleInd, startSoloReplay, exitSoloReplay, LWC_IND,
+    T, K, charts, series, rsiCharts, rsiSeries, getIdx: () => idx, seekToIdx, play, stop, setBar, render, applyView,
     toSec, fromSec, tickLabel,
     get eqSeries() { return eqSeries; }, get eqRange() { return eqRange; }, eqStats,
     jumpToTrade: (id) => jumpToTrade(T.trades.find((t) => t.id === id)),
